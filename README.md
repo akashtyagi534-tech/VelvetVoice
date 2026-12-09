@@ -142,6 +142,13 @@ Q: Can it use less memory?
 
 A: Although VelvetVoice is already very efficient, there are several parts to optimize that can reduce memory usage significantly. Should come later.
 
+## Community
+- [UI app](https://github.com/bertyhell/velvet-voice-ui): Easy to use UI app for VelvetVoice
+- [OpenAI API](https://github.com/rpfilomeno/VelvetVoice-openai-api.git): Simple OpenAI format API to use VelvetVoice
+- [ComfyUI VelvetVoice](https://github.com/UnlimitedEditing/ComfyUI-VelvetVoiceGlue): ComfyUI node to use VelvetVoice
+
+Thanks to all community contributions!
+
 ## Roadmap
 
 - [x] Release model and code
