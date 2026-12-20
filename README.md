@@ -153,7 +153,7 @@ Thanks to all community contributions!
 
 - [x] Release model and code
 - [x] Colab Notebook for simple usage
-- [ ] Huggingface spaces demo
+- [x] Huggingface spaces demo
 - [ ] Optimize code further
 - [ ] Stronger and more controls
       
