@@ -1,0 +1,12 @@
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+python-multipart==0.0.20
+huggingface_hub>=0.25
+numpy
+scipy
+soundfile
+pocket-tts==4.0.1
+pedalboard
+sentence-transformers
+miocodec @ git+https://github.com/Aratako/MioCodec.git
+vocos @ git+https://github.com/langtech-bsc/vocos.git@matcha

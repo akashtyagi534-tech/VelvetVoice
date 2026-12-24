@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: velvetvoice-api
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: VELVET_BUNDLE
+        value: mini
+      - key: VELVET_DEVICE
+        value: cpu
+      - key: VELVET_CODEC
+        value: 24k
+      - key: VELVET_CPU_THREADS
+        value: "2"
+      - key: VELVET_CACHE_DIR
+        value: /app/velvet_models
+      - key: VOICES_DIR
+        value: /app/data/voices

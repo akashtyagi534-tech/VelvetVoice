@@ -4,7 +4,6 @@ import torch
 from huggingface_hub import hf_hub_download
 
 from .engine import VelvetTTS
-from .text_normalizer.model_cpp import SpeechTextNormalizer
 from . import controls as control
 
 class VelvetVoice:
@@ -51,8 +50,10 @@ class VelvetVoice:
         self.normalizer: Optional[SpeechTextNormalizer] = None
         self.voices: Optional[control.VoiceLibrary] = None
 
-        # 1. Load Text Normalizer (optional)
+        # 1. Load Text Normalizer (optional; lazy import keeps llama.cpp out of TTS-only serving)
         if load_mode in ("all", "normalizer"):
+            from .text_normalizer.model_cpp import SpeechTextNormalizer
+
             norm_path = self._download_asset(self.HF_FILES["normalizer"])
             self.normalizer = SpeechTextNormalizer(norm_path)
 
