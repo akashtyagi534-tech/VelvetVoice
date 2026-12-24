@@ -1,6 +1,6 @@
 fastapi==0.115.6
 uvicorn[standard]==0.34.0
-python-multipart==0.0.20
+python-multipart>=0.0.21
 huggingface_hub>=0.25
 numpy
 scipy
