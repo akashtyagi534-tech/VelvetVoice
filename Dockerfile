@@ -18,8 +18,9 @@ RUN apt-get update \
 WORKDIR /app
 
 # CPU-only PyTorch wheels keep the image small and Render-friendly.
+# Pin 2.7.1: VelvetVoice's CPU optimizer relies on torch.jit.freeze (removed in 2.16).
 RUN pip install --upgrade pip \
-    && pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+    && pip install torch==2.7.1 torchaudio==2.7.1 --index-url https://download.pytorch.org/whl/cpu
 
 COPY requirements.txt ./
 RUN pip install -r requirements.txt
