@@ -37,6 +37,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
+from starlette.concurrency import run_in_threadpool
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("velvetvoice")
@@ -54,6 +55,14 @@ MIN_REF_SECONDS = 3.0
 MAX_REF_SECONDS = 180.0
 MAX_TEXT_CHARS = 2000
 MAX_REF_BYTES = 30 * 1024 * 1024
+# Raw JSON/base64 uploads sit in RAM as body + decoded copy, so keep them small.
+# Mobile now sends multipart/form-data (streamed straight to a temp file).
+MAX_JSON_BODY_BYTES = 12 * 1024 * 1024
+MAX_JSON_REF_BYTES = 8 * 1024 * 1024
+MAX_MULTIPART_BYTES = MAX_REF_BYTES + 2 * 1024 * 1024
+UPLOAD_CHUNK = 512 * 1024
+MODEL_WARMING_MSG = "VelvetVoice model is warming up — retry in a few seconds"
+MODEL_BUSY_MSG = "VelvetVoice is busy generating another voice — retry in a few seconds"
 
 VOICES_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -113,12 +122,33 @@ class VelvetEngine:
 
 ENGINE = VelvetEngine()
 GEN_LOCK = threading.Lock()  # one generation at a time keeps CPU/RAM bounded
+PROFILES_LOCK = threading.RLock()
 
 
-def _generate(text: str, voice_source: str | Path, out_path: Path) -> None:
+def _require_engine_ready() -> None:
+    """Fail fast with a JSON 503 while the model is warming up or busy."""
+    if ENGINE.loaded:
+        return
+    if ENGINE.load_error:
+        raise HTTPException(
+            status_code=503,
+            detail=f"VelvetVoice model failed to load: {ENGINE.load_error[:180]}",
+            headers={"Retry-After": "10"},
+        )
+    raise HTTPException(status_code=503, detail=MODEL_WARMING_MSG, headers={"Retry-After": "5"})
+
+
+def _acquire_generation_slot() -> None:
+    """Reject overlapping heavy generations instead of queueing RAM-heavy work."""
+    _require_engine_ready()
+    if not GEN_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=503, detail=MODEL_BUSY_MSG, headers={"Retry-After": "5"})
+
+
+def _generate_locked(text: str, voice_source: str | Path, out_path: Path) -> None:
+    """Run one generation; caller must hold GEN_LOCK."""
     velvet = ENGINE.get()
-    with GEN_LOCK:
-        result = velvet.gen(text, voice=str(voice_source), output_path=str(out_path))
+    result = velvet.gen(text, voice=str(voice_source), output_path=str(out_path))
     if not out_path.exists() or out_path.stat().st_size < 44:
         # Some versions append .wav if no suffix is given; resolve the produced file.
         alt = out_path.with_suffix(".wav")
@@ -132,21 +162,30 @@ def _generate(text: str, voice_source: str | Path, out_path: Path) -> None:
 
 # ------------------------------------------------------------------- profiles
 def _read_profiles() -> list[dict[str, Any]]:
-    if not PROFILES_FILE.exists():
-        return []
-    try:
-        data = json.loads(PROFILES_FILE.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
-    except Exception:
-        log.warning("profiles.json was unreadable; resetting profile index")
-        return []
+    with PROFILES_LOCK:
+        if not PROFILES_FILE.exists():
+            return []
+        try:
+            data = json.loads(PROFILES_FILE.read_text(encoding="utf-8"))
+            return data if isinstance(data, list) else []
+        except Exception:
+            log.warning("profiles.json was unreadable; resetting profile index")
+            return []
 
 
 def _write_profiles(profiles: list[dict[str, Any]]) -> None:
-    VOICES_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = PROFILES_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(profiles, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, PROFILES_FILE)
+    with PROFILES_LOCK:
+        VOICES_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = PROFILES_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(profiles, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, PROFILES_FILE)
+
+
+def _append_profile(profile: dict[str, Any]) -> None:
+    with PROFILES_LOCK:
+        profiles = _read_profiles()
+        profiles.append(profile)
+        _write_profiles(profiles)
 
 
 def _slugify(name: str) -> str:
@@ -169,25 +208,101 @@ def _profile_path(profile: dict[str, Any]) -> Path:
 
 
 # --------------------------------------------------------------------- payload
-async def _parse_payload(request: Request) -> tuple[dict[str, Any], bytes | None, str | None]:
-    """Return (fields, uploaded_bytes, uploaded_mime) from JSON or multipart."""
+_KNOWN_AUDIO_EXTS = {"wav", "mp3", "m4a", "mp4", "aac", "webm", "ogg", "oga", "opus", "flac"}
+
+
+def _content_length(request: Request) -> int | None:
+    raw = request.headers.get("content-length")
+    if raw and raw.isdigit():
+        return int(raw)
+    return None
+
+
+async def _parse_payload(request: Request, workdir: Path) -> tuple[dict[str, Any], Path | None, str | None]:
+    """Return (fields, uploaded_file_path, uploaded_ext) from JSON or multipart.
+
+    Multipart file uploads are streamed chunk-by-chunk from the spooled upload
+    to a temp file so a large clip never sits in RAM (Render free = 512 MiB).
+    JSON/base64 bodies are capped tightly and streamed to a temp file too.
+    """
     ctype = (request.headers.get("content-type") or "").lower()
     if ctype.startswith("multipart/form-data") or ctype.startswith("application/x-www-form-urlencoded"):
-        form = await request.form()
+        length = _content_length(request)
+        if length is not None and length > MAX_MULTIPART_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail="Upload is too large (max 30 MB reference audio)",
+            )
+        try:
+            form = await request.form()
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Could not parse form upload: {exc}") from exc
         fields: dict[str, Any] = {}
-        for key in form.keys():
-            value = form.get(key)
-            if hasattr(value, "read"):
-                continue
-            fields[key] = value
-        upload = form.get("reference_audio") or form.get("file") or form.get("audio")
-        if upload is not None and hasattr(upload, "read"):
-            data = await upload.read()
+        try:
+            for key in form.keys():
+                value = form.get(key)
+                if hasattr(value, "read"):
+                    continue
+                fields[key] = value
+            upload = form.get("reference_audio") or form.get("file") or form.get("audio")
+            if upload is None or not hasattr(upload, "read"):
+                return fields, None, None
             mime = getattr(upload, "content_type", None) or ""
-            return fields, data, mime
-        return fields, None, None
+            ext = _guess_ext(mime)
+            filename = getattr(upload, "filename", "") or ""
+            if filename and "." in filename:
+                fext = filename.rsplit(".", 1)[-1].lower()
+                if fext in _KNOWN_AUDIO_EXTS and (
+                    ext == "wav" or mime in ("", "application/octet-stream")
+                ):
+                    ext = fext
+            dest = workdir / f"reference_in.{ext}"
+            total = 0
+            src = getattr(upload, "file", upload)
+            try:
+                src.seek(0)
+            except Exception:
+                pass
+            with open(dest, "wb") as out:
+                while True:
+                    chunk = await run_in_threadpool(src.read, UPLOAD_CHUNK)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_REF_BYTES:
+                        raise HTTPException(
+                            status_code=413,
+                            detail="reference_audio is too large (max 30 MB)",
+                        )
+                    await run_in_threadpool(out.write, chunk)
+            if total < 256:
+                raise HTTPException(status_code=400, detail="reference_audio is empty or too small")
+            return fields, dest, ext
+        finally:
+            try:
+                await form.close()
+            except Exception:
+                pass
+
+    length = _content_length(request)
+    if length is not None and length > MAX_JSON_BODY_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="JSON upload too large — send reference_audio as multipart/form-data (max 30 MB)",
+        )
     try:
-        body = await request.json()
+        raw_body = await request.body()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Could not read request body") from exc
+    if len(raw_body) > MAX_JSON_BODY_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="JSON upload too large — send reference_audio as multipart/form-data (max 30 MB)",
+        )
+    try:
+        body = json.loads(raw_body)
     except Exception as exc:
         raise HTTPException(status_code=400, detail="Request body must be JSON or multipart form data") from exc
     if not isinstance(body, dict):
@@ -226,20 +341,37 @@ def _guess_ext(mime: str, fallback: str = "wav") -> str:
     return fallback
 
 
-def _decode_reference(value: Any) -> tuple[bytes, str]:
+def _decode_reference_to_file(value: Any, workdir: Path) -> tuple[Path, str]:
+    """Download or decode a JSON/URL reference into a temp file (bounded memory)."""
     if not isinstance(value, str) or not value.strip():
-        raise HTTPException(status_code=422, detail="'reference_audio' is required (base64, data URL or http URL)")
+        raise HTTPException(status_code=422, detail="'reference_audio' is required (multipart file, base64, data URL or http URL)")
     raw = value.strip()
     if raw.startswith(("http://", "https://")):
+        mime = ""
+        dest = workdir / "reference_url.audio"
         try:
             with urllib.request.urlopen(raw, timeout=30) as resp:  # noqa: S310 - user-supplied reference
-                mime = resp.headers.get("Content-Type", "")
-                data = resp.read(MAX_REF_BYTES + 1)
+                mime = resp.headers.get("Content-Type", "") or ""
+                ext = _guess_ext(mime)
+                dest = workdir / f"reference_in.{ext}"
+                total = 0
+                with open(dest, "wb") as out:
+                    while True:
+                        chunk = resp.read(UPLOAD_CHUNK)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > MAX_REF_BYTES:
+                            raise HTTPException(status_code=413, detail="reference_audio is too large (max 30 MB)")
+                        out.write(chunk)
+        except HTTPException:
+            raise
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Could not download reference_audio: {exc}") from exc
-        if len(data) > MAX_REF_BYTES:
-            raise HTTPException(status_code=413, detail="reference_audio is too large (max 30 MB)")
-        return data, _guess_ext(mime)
+        if dest.stat().st_size < 256:
+            raise HTTPException(status_code=400, detail="reference_audio is empty or too small")
+        return dest, _guess_ext(mime)
+
     mime = ""
     if raw.startswith("data:"):
         header, _, payload = raw.partition(",")
@@ -249,15 +381,26 @@ def _decode_reference(value: Any) -> tuple[bytes, str]:
     # Tolerate URL-safe base64 and missing padding from browser encoders.
     clean = clean.replace("-", "+").replace("_", "/")
     clean += "=" * (-len(clean) % 4)
+    if len(clean) > ((MAX_JSON_REF_BYTES + 2) // 3) * 4 + 16:
+        raise HTTPException(
+            status_code=413,
+            detail="JSON base64 reference is too large (max 8 MB) — upload as multipart/form-data for clips up to 30 MB",
+        )
     try:
         data = base64.b64decode(clean, validate=False)
     except (binascii.Error, ValueError) as exc:
         raise HTTPException(status_code=400, detail="reference_audio is not valid base64") from exc
     if len(data) < 256:
         raise HTTPException(status_code=400, detail="reference_audio is empty or too small")
-    if len(data) > MAX_REF_BYTES:
-        raise HTTPException(status_code=413, detail="reference_audio is too large (max 30 MB)")
-    return data, _guess_ext(mime)
+    if len(data) > MAX_JSON_REF_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="JSON base64 reference is too large (max 8 MB) — upload as multipart/form-data for clips up to 30 MB",
+        )
+    ext = _guess_ext(mime)
+    dest = workdir / f"reference_in.{ext}"
+    dest.write_bytes(data)
+    return dest, ext
 
 
 def _run(cmd: list[str], timeout: int = 180) -> subprocess.CompletedProcess:
@@ -271,18 +414,20 @@ def _probe_duration(path: Path) -> float:
         timeout=60,
     )
     if proc.returncode != 0:
-        raise HTTPException(status_code=400, detail="Could not read reference audio; upload WAV, MP3 or M4A")
+        raise HTTPException(status_code=400, detail="Could not read reference audio; upload WAV, MP3, M4A, WebM, OGG or FLAC")
     try:
         return float(proc.stdout.decode().strip().splitlines()[0])
     except Exception as exc:
         raise HTTPException(status_code=400, detail="Could not determine reference audio duration") from exc
 
 
-def _prepare_reference(data: bytes, ext: str, workdir: Path) -> tuple[Path, float, int]:
-    """Convert arbitrary audio bytes to a mono 24 kHz PCM16 WAV and validate duration."""
+def _prepare_reference(src: Path, ext: str, workdir: Path) -> tuple[Path, float, int]:
+    """Convert an uploaded reference file to mono 24 kHz PCM16 WAV and validate duration."""
     ext = re.sub(r"[^a-z0-9]", "", (ext or "wav").lower()) or "wav"
-    src = workdir / f"reference_in.{ext}"
-    src.write_bytes(data)
+    if src.suffix.lower() != f".{ext}":
+        normalized = workdir / f"reference_src.{ext}"
+        shutil.copyfile(src, normalized)
+        src = normalized
     duration = _probe_duration(src)
     if duration < MIN_REF_SECONDS:
         raise HTTPException(
@@ -382,9 +527,29 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
     expose_headers=[
-        "X-Voice-Id", "X-Voice-Name", "X-Voice-Type", "X-Audio-Sample-Rate",
+        "X-Voice-Id", "X-Voice-Name", "X-Voice-Type", "X-Audio-Sample-Rate", "Retry-After",
     ],
 )
+
+
+@app.exception_handler(MemoryError)
+async def memory_error_handler(request: Request, exc: MemoryError) -> JSONResponse:
+    log.error("Out of memory while handling %s %s", request.method, request.url.path)
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "VelvetVoice is low on memory right now — retry in a few seconds."},
+        headers={"Retry-After": "8"},
+    )
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    log.exception("Unhandled error on %s %s", request.method, request.url.path)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "VelvetVoice server error — retry in a few seconds."},
+        headers={"Retry-After": "5"},
+    )
 
 
 @app.get("/health")
@@ -413,31 +578,50 @@ def list_voices() -> dict[str, Any]:
 
 @app.post("/tts/clone")
 async def tts_clone(request: Request) -> Response:
-    payload, upload_bytes, upload_mime = await _parse_payload(request)
-    text = _clean_text(payload.get("text"), "text")
-    voice_name = _clean_text(payload.get("voice_name"), "voice_name", required=False) or "My Voice"
-    voice_name = voice_name[:80]
-    if upload_bytes is not None:
-        ref_bytes, ref_ext = upload_bytes, _guess_ext(upload_mime)
-    else:
-        ref_bytes, ref_ext = _decode_reference(payload.get("reference_audio"))
-
     with tempfile.TemporaryDirectory(prefix="velvet-clone-") as tmp:
         work = Path(tmp)
-        ref_wav, duration, _ = _prepare_reference(ref_bytes, ref_ext, work)
-        voice_id = _new_voice_id(voice_name)
-        stored_ref = VOICES_DIR / f"{voice_id}.wav"
-        shutil.copyfile(ref_wav, stored_ref)
-        out_wav = work / "output.wav"
+        payload, upload_path, upload_ext = await _parse_payload(request, work)
+        text = _clean_text(payload.get("text"), "text")
+        voice_name = _clean_text(payload.get("voice_name"), "voice_name", required=False) or "My Voice"
+        voice_name = voice_name[:80]
+        if upload_path is not None:
+            ref_src, ref_ext = upload_path, upload_ext or _guess_ext("")
+        else:
+            ref_src, ref_ext = await run_in_threadpool(_decode_reference_to_file, payload.get("reference_audio"), work)
+
         try:
-            _generate(text, ref_wav, out_wav)
+            ref_wav, duration, _ = await run_in_threadpool(_prepare_reference, ref_src, ref_ext, work)
         except HTTPException:
             raise
+        except subprocess.TimeoutExpired as exc:
+            raise HTTPException(status_code=504, detail="Reference audio conversion timed out — try a shorter clip") from exc
+
+        _acquire_generation_slot()
+        out_wav = work / "output.wav"
+        try:
+            await run_in_threadpool(_generate_locked, text, ref_wav, out_wav)
+        except HTTPException:
+            raise
+        except MemoryError as exc:
+            log.exception("clone generation ran out of memory")
+            raise HTTPException(
+                status_code=503,
+                detail="VelvetVoice is low on memory right now — retry in a few seconds.",
+                headers={"Retry-After": "8"},
+            ) from exc
         except Exception as exc:
             log.exception("clone generation failed")
             raise HTTPException(status_code=500, detail=f"VelvetVoice generation failed: {exc}") from exc
+        finally:
+            if GEN_LOCK.locked():
+                try:
+                    GEN_LOCK.release()
+                except RuntimeError:
+                    pass
 
-        profiles = _read_profiles()
+        voice_id = _new_voice_id(voice_name)
+        stored_ref = VOICES_DIR / f"{voice_id}.wav"
+        await run_in_threadpool(shutil.copyfile, ref_wav, stored_ref)
         profile = {
             "id": voice_id,
             "name": voice_name,
@@ -446,10 +630,10 @@ async def tts_clone(request: Request) -> Response:
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "duration_seconds": round(duration, 2),
         }
-        profiles.append(profile)
-        _write_profiles(profiles)
+        _append_profile(profile)
         sr = _sample_rate_of(out_wav)
-        return _audio_response(
+        return await run_in_threadpool(
+            _audio_response,
             out_wav,
             payload=payload,
             reply_format=_reply_format(payload, request),
@@ -462,34 +646,57 @@ async def tts_clone(request: Request) -> Response:
         )
 
 
+def _generate_design_locked(description: str, text: str, ref_wav: Path, out_wav: Path) -> None:
+    velvet = ENGINE.get()
+    log.info("Designing voice: %s", description[:120])
+    velvet.generate_voice(description=description, save_path=str(ref_wav))
+    velvet.gen(text, voice=str(ref_wav), output_path=str(out_wav))
+
+
 @app.post("/tts/design")
 async def tts_design(request: Request) -> Response:
-    payload, _, _ = await _parse_payload(request)
+    req_dir = Path(tempfile.mkdtemp(prefix="velvet-req-"))
+    try:
+        payload, _, _ = await _parse_payload(request, req_dir)
+    finally:
+        shutil.rmtree(req_dir, ignore_errors=True)
     text = _clean_text(payload.get("text"), "text")
     description = _clean_text(payload.get("description"), "description")
     voice_name = _clean_text(payload.get("voice_name"), "voice_name", required=False)
     if not voice_name:
         voice_name = "Designed: " + " ".join(description.split()[:6])
     voice_name = voice_name[:80]
+    _acquire_generation_slot()
     voice_id = _new_voice_id(voice_name)
     ref_wav = VOICES_DIR / f"{voice_id}.wav"
     out_dir = Path(tempfile.mkdtemp(prefix="velvet-design-"))
     out_wav = out_dir / "output.wav"
     try:
-        velvet = ENGINE.get()
-        with GEN_LOCK:
-            log.info("Designing voice: %s", description[:120])
-            velvet.generate_voice(description=description, save_path=str(ref_wav))
-            velvet.gen(text, voice=str(ref_wav), output_path=str(out_wav))
+        await run_in_threadpool(_generate_design_locked, description, text, ref_wav, out_wav)
+    except MemoryError as exc:
+        log.exception("design generation ran out of memory")
+        if ref_wav.exists():
+            ref_wav.unlink(missing_ok=True)
+        shutil.rmtree(out_dir, ignore_errors=True)
+        raise HTTPException(
+            status_code=503,
+            detail="VelvetVoice is low on memory right now — retry in a few seconds.",
+            headers={"Retry-After": "8"},
+        ) from exc
     except Exception as exc:
         log.exception("design generation failed")
         if ref_wav.exists():
             ref_wav.unlink(missing_ok=True)
         shutil.rmtree(out_dir, ignore_errors=True)
         raise HTTPException(status_code=500, detail=f"VelvetVoice voice design failed: {exc}") from exc
+    finally:
+        if GEN_LOCK.locked():
+            try:
+                GEN_LOCK.release()
+            except RuntimeError:
+                pass
     created_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    profiles = _read_profiles()
-    profiles.append({
+    _append_profile({
         "id": voice_id,
         "name": voice_name,
         "type": "designed",
@@ -497,26 +704,31 @@ async def tts_design(request: Request) -> Response:
         "file": ref_wav.name,
         "created_at": created_at,
     })
-    _write_profiles(profiles)
     sr = _sample_rate_of(out_wav)
-    resp = _audio_response(
-        out_wav,
-        payload=payload,
-        reply_format=_reply_format(payload, request),
-        voice_id=voice_id,
-        voice_name=voice_name,
-        voice_type="designed",
-        text=text,
-        sample_rate=sr,
-        extra={"description": description},
-    )
-    shutil.rmtree(out_dir, ignore_errors=True)
-    return resp
+    try:
+        return await run_in_threadpool(
+            _audio_response,
+            out_wav,
+            payload=payload,
+            reply_format=_reply_format(payload, request),
+            voice_id=voice_id,
+            voice_name=voice_name,
+            voice_type="designed",
+            text=text,
+            sample_rate=sr,
+            extra={"description": description},
+        )
+    finally:
+        shutil.rmtree(out_dir, ignore_errors=True)
 
 
 @app.post("/tts/speak")
 async def tts_speak(request: Request) -> Response:
-    payload, _, _ = await _parse_payload(request)
+    req_dir = Path(tempfile.mkdtemp(prefix="velvet-req-"))
+    try:
+        payload, _, _ = await _parse_payload(request, req_dir)
+    finally:
+        shutil.rmtree(req_dir, ignore_errors=True)
     text = _clean_text(payload.get("text"), "text")
     voice_id = _clean_text(payload.get("voice_id"), "voice_id")
     profiles = _read_profiles()
@@ -524,17 +736,30 @@ async def tts_speak(request: Request) -> Response:
     if profile is None:
         raise HTTPException(status_code=404, detail=f"Voice profile '{voice_id}' not found; clone or design it again")
     ref_path = _profile_path(profile)
+    _acquire_generation_slot()
     with tempfile.TemporaryDirectory(prefix="velvet-speak-") as tmp:
         out_wav = Path(tmp) / "output.wav"
         try:
-            _generate(text, ref_path, out_wav)
-        except HTTPException:
-            raise
+            await run_in_threadpool(_generate_locked, text, ref_path, out_wav)
+        except MemoryError as exc:
+            log.exception("speak generation ran out of memory")
+            raise HTTPException(
+                status_code=503,
+                detail="VelvetVoice is low on memory right now — retry in a few seconds.",
+                headers={"Retry-After": "8"},
+            ) from exc
         except Exception as exc:
             log.exception("speak generation failed")
             raise HTTPException(status_code=500, detail=f"VelvetVoice generation failed: {exc}") from exc
+        finally:
+            if GEN_LOCK.locked():
+                try:
+                    GEN_LOCK.release()
+                except RuntimeError:
+                    pass
         sr = _sample_rate_of(out_wav)
-        return _audio_response(
+        return await run_in_threadpool(
+            _audio_response,
             out_wav,
             payload=payload,
             reply_format=_reply_format(payload, request),
