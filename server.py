@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import gc
 import json
 import logging
 import os
@@ -45,8 +46,10 @@ log = logging.getLogger("velvetvoice")
 BUNDLE = os.getenv("VELVET_BUNDLE", "mini")
 DEVICE = os.getenv("VELVET_DEVICE", "cpu")
 CODEC = os.getenv("VELVET_CODEC", "24k")
+LOAD_MODE = os.getenv("VELVET_LOAD_MODE", "tts")
 CPU_THREADS = int(os.getenv("VELVET_CPU_THREADS", "2"))
 FLOW_GAIN = float(os.getenv("VELVET_FLOW_GAIN", "1.1"))
+MAX_CLONE_SECONDS = max(3.0, min(15.0, float(os.getenv("VELVET_MAX_CLONE_SECONDS", "5"))))
 CACHE_DIR = os.getenv("VELVET_CACHE_DIR", str(Path.cwd() / "velvet_models"))
 VOICES_DIR = Path(os.getenv("VOICES_DIR", str(Path.cwd() / "data" / "voices")))
 PROFILES_FILE = VOICES_DIR / "profiles.json"
@@ -101,13 +104,14 @@ class VelvetEngine:
 
             started = time.time()
             log.info(
-                "Loading VelvetVoice bundle=%s codec=%s device=%s threads=%s cache=%s",
-                BUNDLE, CODEC, DEVICE, CPU_THREADS, CACHE_DIR,
+                "Loading VelvetVoice load_mode=%s bundle=%s codec=%s device=%s threads=%s cache=%s",
+                LOAD_MODE, BUNDLE, CODEC, DEVICE, CPU_THREADS, CACHE_DIR,
             )
-            # load_mode="voice_gen" loads the TTS backbone + voice generator and skips the
-            # heavy llama.cpp text normalizer; the normalizer is not needed for TTS.
+            # Default load_mode="tts" skips both the llama.cpp normalizer and the
+            # voice_generator tensors (references.pt + transforms.pt) so cloning
+            # fits safely inside Render free tier (512 MiB RAM).
             self._model = VelvetVoice(
-                load_mode="voice_gen",
+                load_mode=LOAD_MODE,
                 bundle=BUNDLE,
                 codec=CODEC,
                 device=DEVICE,
@@ -115,6 +119,7 @@ class VelvetEngine:
                 flow_gain=FLOW_GAIN,
                 cache_dir=CACHE_DIR,
             )
+            gc.collect()
             self._load_error = None
             log.info("VelvetVoice ready in %.1fs", time.time() - started)
             return self._model
@@ -146,9 +151,16 @@ def _acquire_generation_slot() -> None:
 
 
 def _generate_locked(text: str, voice_source: str | Path, out_path: Path) -> None:
-    """Run one generation; caller must hold GEN_LOCK."""
+    """Run one generation with tight memory hygiene; caller must hold GEN_LOCK."""
+    import torch
+
     velvet = ENGINE.get()
-    result = velvet.gen(text, voice=str(voice_source), output_path=str(out_path))
+    gc.collect()
+    try:
+        with torch.inference_mode():
+            result = velvet.gen(text, voice=str(voice_source), output_path=str(out_path))
+    finally:
+        gc.collect()
     if not out_path.exists() or out_path.stat().st_size < 44:
         # Some versions append .wav if no suffix is given; resolve the produced file.
         alt = out_path.with_suffix(".wav")
@@ -442,6 +454,7 @@ def _prepare_reference(src: Path, ext: str, workdir: Path) -> tuple[Path, float,
     wav_path = workdir / "reference_24k.wav"
     proc = _run(
         ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(src),
+         "-t", f"{MAX_CLONE_SECONDS:g}",
          "-ac", "1", "-ar", "24000", "-sample_fmt", "s16", "-vn", str(wav_path)],
         timeout=180,
     )
@@ -647,10 +660,22 @@ async def tts_clone(request: Request) -> Response:
 
 
 def _generate_design_locked(description: str, text: str, ref_wav: Path, out_wav: Path) -> None:
+    import torch
+
     velvet = ENGINE.get()
+    if getattr(velvet, "voices", None) is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Voice design is disabled on low-RAM mode (set VELVET_LOAD_MODE=voice_gen on a higher-RAM plan).",
+        )
     log.info("Designing voice: %s", description[:120])
-    velvet.generate_voice(description=description, save_path=str(ref_wav))
-    velvet.gen(text, voice=str(ref_wav), output_path=str(out_wav))
+    gc.collect()
+    try:
+        with torch.inference_mode():
+            velvet.generate_voice(description=description, save_path=str(ref_wav))
+            velvet.gen(text, voice=str(ref_wav), output_path=str(out_wav))
+    finally:
+        gc.collect()
 
 
 @app.post("/tts/design")
@@ -673,6 +698,11 @@ async def tts_design(request: Request) -> Response:
     out_wav = out_dir / "output.wav"
     try:
         await run_in_threadpool(_generate_design_locked, description, text, ref_wav, out_wav)
+    except HTTPException:
+        if ref_wav.exists():
+            ref_wav.unlink(missing_ok=True)
+        shutil.rmtree(out_dir, ignore_errors=True)
+        raise
     except MemoryError as exc:
         log.exception("design generation ran out of memory")
         if ref_wav.exists():
